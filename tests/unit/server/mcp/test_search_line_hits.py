@@ -831,6 +831,89 @@ def test_needles_git_cannot_take_as_one_argument_use_the_python_scan(scan_repo, 
     assert _line_hits._files_holding(scan_repo, needle) is None
 
 
+_LITERAL = "Dernière mise à jour"
+
+
+def _commit(root, *paths: str) -> None:
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "add", *paths], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "more"], check=True)
+
+
+def test_a_non_ascii_literal_reads_only_the_files_holding_it(scan_repo, monkeypatch):
+    # ASCII filler under docs/ ranks as source and sorts first, and alone it
+    # passes the byte budget: only git grep reaches the files with the literal.
+    for i in range(3):
+        filler = "export const filler = 1;\n" * 40
+        (scan_repo / "docs" / f"filler-{i}.ts").write_text(filler, encoding="utf-8")
+    (scan_repo / "src" / "LegalPage.tsx").write_text(
+        f"lastUpdated: '{_LITERAL}',\n", encoding="utf-8"
+    )
+    (scan_repo / "i18n").mkdir()
+    (scan_repo / "i18n" / "fr.json").write_text(
+        f'{{"lastUpdated": "{_LITERAL}"}}\n', encoding="utf-8"
+    )
+    _commit(scan_repo, "docs", "src", "i18n")
+    held = {"src/LegalPage.tsx", "i18n/fr.json"}
+    budget = sum((scan_repo / rel).stat().st_size for rel in held)
+    monkeypatch.setattr(_line_hits, "MAX_SCAN_BYTES", budget)
+
+    rows, reasons = _line_hits._scan_listed(scan_repo, _LITERAL, False)
+
+    assert reasons == []
+    assert {r["path"] for r in rows} == held
+
+
+@pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "untracked"])
+def test_a_non_ascii_literal_still_counts_text_in_another_encoding(scan_repo, tracked):
+    (scan_repo / "src" / "page.tsx").write_text(f"'{_LITERAL}'\n", encoding="utf-8")
+    (scan_repo / "src" / "legacy.txt").write_bytes(f"{_LITERAL}\n".encode("latin-1"))
+    # UTF-8 text outside ASCII without the literal: read, and ruled out.
+    (scan_repo / "src" / "names.md").write_text("Zoë\n", encoding="utf-8")
+    if tracked:
+        _commit(scan_repo, "src")
+
+    rows, reasons = _line_hits._scan_listed(scan_repo, _LITERAL, False)
+
+    assert {r["path"] for r in rows} == {"src/page.tsx"}
+    assert reasons == ["1 non-UTF-8 text files not scanned"]
+
+
+def test_git_grep_and_python_scan_serve_the_same_rows_for_a_non_ascii_literal(
+    scan_repo, monkeypatch
+):
+    (scan_repo / "src" / "page.tsx").write_text(f"'{_LITERAL}'\n", encoding="utf-8")
+    (scan_repo / "docs" / "fr.md").write_text(f"{_LITERAL} : 3 mai\n", encoding="utf-8")
+    (scan_repo / "src" / "legacy.txt").write_bytes(f"{_LITERAL}\n".encode("latin-1"))
+    _commit(scan_repo, "docs", "src")
+
+    via_git = _line_hits._scan_listed(scan_repo, _LITERAL, False)
+    monkeypatch.setattr(_line_hits, "_non_ascii_files", lambda _root, _needle: None)
+
+    assert _line_hits._scan_listed(scan_repo, _LITERAL, False) == via_git
+    assert {r["path"] for r in via_git[0]} == {"src/page.tsx", "docs/fr.md"}
+    assert via_git[1] == ["1 non-UTF-8 text files not scanned"]
+
+
+def test_one_call_lists_the_non_ascii_files_once(scan_repo, monkeypatch):
+    (scan_repo / "src" / "names.md").write_text("Zoë et Léa\n", encoding="utf-8")
+    real_run = subprocess.run
+    listings: list[list[str]] = []
+
+    def counting(cmd, *args, **kwargs):
+        if "-f" in cmd:
+            listings.append(cmd)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(_line_hits.subprocess, "run", counting)
+    with _line_hits.line_read_memo():
+        zoe = _line_hits.word_scan(scan_repo, "Zoë")
+        lea = _line_hits.word_scan(scan_repo, "Léa")
+    assert len(listings) == 1
+    for rows, complete, _unread in (zoe, lea):
+        assert complete and {r["path"] for r in rows} == {"src/names.md"}
+
+
 @pytest.mark.parametrize(
     "query, expected",
     [

@@ -265,9 +265,18 @@ def _is_utf8(data: bytes) -> bool:
 
 
 def _git_paths(
-    root: Path, args: list[str], timeout: float, ok: tuple[int, ...]
+    root: Path,
+    args: list[str],
+    timeout: float,
+    ok: tuple[int, ...],
+    *,
+    patterns: bytes | None = None,
 ) -> list[str] | None:
-    """The NUL-separated paths a git command prints outside pruned dirs, or ``None`` on failure."""
+    """The NUL-separated paths a git command prints outside pruned dirs, or ``None`` on failure.
+
+    *patterns* are the command's standard input (``grep -f -``), matched in the
+    C locale so that a byte outside ASCII matches that byte alone.
+    """
     from repowise.server.mcp_server import _state
 
     if not _state.git_available():
@@ -276,7 +285,9 @@ def _git_paths(
         proc = subprocess.run(
             ["git", "-C", str(root), *args],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
+            input=patterns,
+            stdin=subprocess.DEVNULL if patterns is None else None,
+            env=None if patterns is None else {**os.environ, "LC_ALL": "C"},
             timeout=timeout,
             check=False,
         )
@@ -330,9 +341,19 @@ def _git_files_holding(
     With *word*, only as a whole word; with *globs*, only files they match.
     ``None`` when git cannot answer in time, for a needle that is not one plain
     argument, or for a non-ASCII one, whose misses in non-UTF-8 files only the
-    Python scan can report.
+    Python scan can report (a line scan narrows one with :func:`_non_ascii_files`).
     """
-    if not needle.isascii() or "\n" in needle or "\0" in needle or needle.startswith("-"):
+    if not needle.isascii():
+        return None
+    return _grep_files_holding(root, needle, word=word, globs=globs)
+
+
+def _grep_files_holding(
+    root: Path, needle: str, *, word: bool = False, globs: tuple[str, ...] = ()
+) -> list[str] | None:
+    """:func:`_git_files_holding` for a needle in any script: the files whose
+    bytes hold its UTF-8 form."""
+    if "\n" in needle or "\0" in needle or needle.startswith("-"):
         return None
     # Tracked files only: ``--untracked`` makes git walk and read the whole work
     # tree instead of the index, several times slower on a large checkout. The
@@ -349,21 +370,73 @@ def _git_files_holding(
     return None if untracked is None else tracked + untracked
 
 
+# Every byte outside ASCII, one to a line: the patterns of the git grep that
+# lists the text files holding any of them.
+_NON_ASCII_PATTERNS = b"".join(bytes((byte, 0x0A)) for byte in range(0x80, 0x100))
+_NON_ASCII_BYTE = re.compile(rb"[\x80-\xff]")
+
+
+def _non_ascii_files(root: Path, needle: str) -> tuple[list[str], list[str]] | None:
+    """``(holding, unsure)`` for a non-ASCII *needle*: the listed files whose bytes
+    hold its UTF-8 form, and the other text files with a byte outside ASCII.
+
+    A file of ASCII bytes alone holds the needle in no encoding that extends
+    ASCII. One of the others can hold it in an encoding other than UTF-8, which
+    only reading it tells, so a scan reads them after the holding files and
+    counts each that is not UTF-8. ``None`` when git cannot say.
+    """
+    held = _grep_files_holding(root, needle)
+    if held is None:
+        return None
+    beyond = _non_ascii_listed(root)
+    if beyond is None:
+        return None
+    holding = set(held)
+    return held, [f for f in beyond if f not in holding]
+
+
+def _non_ascii_listed(root: Path) -> list[str] | None:
+    """The listed text files holding a byte outside ASCII, or ``None`` when git
+    cannot say. Listed once inside :func:`line_read_memo`: every non-ASCII word
+    of one call asks for the same files."""
+    memo = _HOLDING_MEMO.get()
+    key = ("non-ascii", str(root))
+    if memo is not None and key in memo:
+        return memo[key]
+    # -I: the scan decodes no binary file. git reads UTF-16 text as binary, so
+    # it goes unreported here as it does for an ASCII needle.
+    args = ["-c", "grep.fullName=false", "grep", "-l", "-z", "-I", "--no-color", "-F", "-f", "-"]
+    tracked = _git_paths(root, args, _GIT_GREP_SECONDS, (0, 1), patterns=_NON_ASCII_PATTERNS)
+    untracked = None if tracked is None else _untracked_matching(root, _NON_ASCII_BYTE, ())
+    found = None if tracked is None or untracked is None else tracked + untracked
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
 def _untracked_holding(
     root: Path, needle: str, *, word: bool, globs: tuple[str, ...]
 ) -> list[str] | None:
     """The untracked files git grep ``--untracked`` would add, matched in
     Python; ``None`` when they cannot all be read in the grep's time budget."""
-    untracked = _untracked_files(root)
-    if untracked is None:
-        return None
-    if globs:
-        untracked = [f for f in untracked if any(fnmatch.fnmatchcase(f, g) for g in globs)]
     held = re.compile(
         rb"(?<![A-Za-z0-9_])" + re.escape(needle.encode()) + rb"(?![A-Za-z0-9_])"
         if word
         else re.escape(needle.encode())
     )
+    return _untracked_matching(root, held, globs)
+
+
+def _untracked_matching(
+    root: Path, held: re.Pattern[bytes], globs: tuple[str, ...]
+) -> list[str] | None:
+    """The untracked files (under *globs* when given) whose bytes match *held*;
+    ``None`` when they cannot all be read in the grep's time budget."""
+    untracked = _untracked_files(root)
+    if untracked is None:
+        return None
+    if globs:
+        untracked = [f for f in untracked if any(fnmatch.fnmatchcase(f, g) for g in globs)]
     # One pass per repo at a time, so each budget measures its own work and not
     # the prefetched passes it would share the interpreter with.
     with _untracked_lock(root):
@@ -460,6 +533,21 @@ def _scan_rank(rel: str) -> int:
     return ("production", "test", "example", "doc").index(population)
 
 
+def _scan_order(rel: str) -> tuple[int, str]:
+    return _scan_rank(rel), rel
+
+
+def _files_to_scan(root: Path, needle: str | None) -> tuple[list[str], list[str]]:
+    """``(files, unsure)``: the files holding *needle* when git can say, else every
+    listed file, and for a non-ASCII needle the other files that can hold it."""
+    if needle and not needle.isascii():
+        found = _non_ascii_files(root, needle)
+        if found is not None:
+            return found
+    held = _files_holding(root, needle) if needle else None
+    return (_listed_files(root) if held is None else held), []
+
+
 def _scan_listed(root: Path, needle: str, word: bool) -> tuple[list[dict[str, Any]], list[str]]:
     files, reasons = _scan_files(root, needle)
     rows, scan_reasons = scan_literal(root, files, needle, word)
@@ -468,11 +556,13 @@ def _scan_listed(root: Path, needle: str, word: bool) -> tuple[list[dict[str, An
 
 def _scan_files(root: Path, needle: str | None) -> tuple[list[str], list[str]]:
     """The listed files to scan (those holding *needle* when git can say), source
-    first, and the reason excluded paths were left out."""
-    held = _files_holding(root, needle) if needle else None
-    files = _listed_files(root) if held is None else held
-    # Ordered so a scan that stops on a budget has read source before docs.
-    files = sorted(files, key=lambda f: (_scan_rank(f), f))
+    first, and the reason excluded paths were left out. A non-ASCII needle's
+    files are followed by the ones only a read can rule out (see
+    :func:`_non_ascii_files`)."""
+    held, unsure = _files_to_scan(root, needle)
+    # Ordered so a scan that stops on a budget has read source before docs, and
+    # every file holding the needle before a file read only to rule it out.
+    files = sorted(held, key=_scan_order) + sorted(unsure, key=_scan_order)
     patterns = load_repo_config(root).get("exclude_patterns") or []
     reasons: list[str] = []
     if patterns:
